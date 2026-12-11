@@ -18,6 +18,9 @@ final class StatusItemController: NSObject {
     private var keepAliveTimer: Timer?
     private var extraTimer: Timer?
     private var lastExtraX: CGFloat = .nan
+    private var lastExtraCount = 0
+    private var candidateExtraCount = -1
+    private var candidateExtraTicks = 0
     private var wakeObserver: NSObjectProtocol?
     private var appLaunchObserver: NSObjectProtocol?
     private var appQuitObserver: NSObjectProtocol?
@@ -32,6 +35,7 @@ final class StatusItemController: NSObject {
             self?.refreshStrip()
         }
         strip.onSelectDesktop = { [weak self] desktop in
+            self?.freezePosition(for: 2.0)
             self?.desktopSwitcher?.switchToDesktop(desktop)
         }
         strip.onSpaces = { [weak self] in
@@ -46,14 +50,15 @@ final class StatusItemController: NSObject {
             object: nil,
             queue: .main
         ) { [weak self] _ in
-            self?.positionPanel(force: true)
+            guard let self, Date() >= self.suppressPositionUntil else { return }
+            self.positionPanel(force: true)
         }
         spaceObserver = NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.activeSpaceDidChangeNotification,
             object: nil,
             queue: .main
         ) { [weak self] _ in
-            self?.suppressPositionUntil = Date().addingTimeInterval(1.6)
+            self?.freezePosition(for: 2.0)
         }
         wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.didWakeNotification,
@@ -164,9 +169,17 @@ final class StatusItemController: NSObject {
         lastStripSize = size
         if sizeChanged {
             strip.frame = NSRect(origin: .zero, size: size)
-            // Keep the right edge glued to the extras; shrinking in place
-            // would slide names left into the hole.
-            positionPanel(force: true, using: size)
+            // During a space swipe, keep the right edge where it is so the
+            // names do not chase extras across the menu bar.
+            if Date() < suppressPositionUntil, let panel {
+                var frame = panel.frame
+                let right = frame.maxX
+                frame.size = size
+                frame.origin.x = right - size.width
+                panel.setFrame(frame, display: true)
+            } else {
+                positionPanel(force: true, using: size)
+            }
         }
     }
 
@@ -178,8 +191,12 @@ final class StatusItemController: NSObject {
         let menuBarHeight = max(frame.maxY - visible.maxY, 24)
         let size = sizeOverride ?? panel.frame.size
         let gap: CGFloat = 8
-        let leftmostExtra = leftmostForeignMenuBarX(on: screen) ?? (visible.maxX - 220)
+        let snap = leftmostForeignMenuBarX(on: screen)
+        let leftmostExtra = snap?.x ?? (visible.maxX - 220)
         lastExtraX = leftmostExtra
+        if let snap {
+            lastExtraCount = snap.count
+        }
         var x = leftmostExtra - size.width - gap
         x = min(max(x, visible.minX + 8), visible.maxX - size.width - 8)
         let y = frame.maxY - menuBarHeight + (menuBarHeight - size.height) / 2
@@ -195,15 +212,40 @@ final class StatusItemController: NSObject {
         }
     }
 
-    /// Slide to stay left of status extras when an app adds or removes one.
-    /// Skipped during space switches so the bar does not stutter.
+    private func freezePosition(for seconds: TimeInterval) {
+        let until = Date().addingTimeInterval(seconds)
+        if until > suppressPositionUntil {
+            suppressPositionUntil = until
+        }
+        candidateExtraTicks = 0
+    }
+
+    /// Slide only when an extra appears or disappears. Ignore extras that
+    /// merely translate during a desktop-switch animation.
     private func followExtrasIfNeeded() {
         guard Date() >= suppressPositionUntil else { return }
         guard let screen = NSScreen.main else { return }
-        guard let extra = leftmostForeignMenuBarX(on: screen) else { return }
-        if lastExtraX.isNaN || abs(extra - lastExtraX) > 6 {
-            positionPanel(force: true)
+        guard let snap = extrasSnapshot(on: screen) else { return }
+
+        if snap.count == candidateExtraCount {
+            candidateExtraTicks += 1
+        } else {
+            candidateExtraCount = snap.count
+            candidateExtraTicks = 1
         }
+        // ~1.2s of the same extra set before we believe it (3 × 0.4s).
+        guard candidateExtraTicks >= 3 else { return }
+
+        if lastExtraCount == 0 {
+            lastExtraCount = snap.count
+            lastExtraX = snap.leftmostX
+            return
+        }
+        guard snap.count != lastExtraCount else { return }
+
+        lastExtraCount = snap.count
+        lastExtraX = snap.leftmostX
+        positionPanel(force: true)
     }
 
     private func stripIsOnMenuBar() -> Bool {
@@ -211,14 +253,25 @@ final class StatusItemController: NSObject {
         return abs(panel.frame.maxY - screen.frame.maxY) < 40
     }
 
+    private struct ExtraSnapshot {
+        var count: Int
+        var leftmostX: CGFloat
+    }
+
+    /// Status extras on the menu bar, excluding us.
+    private func extrasSnapshot(on screen: NSScreen) -> ExtraSnapshot? {
+        leftmostForeignMenuBarX(on: screen).map { ExtraSnapshot(count: $0.count, leftmostX: $0.x) }
+    }
+
     /// CG-window X of the leftmost on-screen extra in the menu bar, excluding us.
-    private func leftmostForeignMenuBarX(on screen: NSScreen) -> CGFloat? {
+    private func leftmostForeignMenuBarX(on screen: NSScreen) -> (count: Int, x: CGFloat)? {
         let options: CGWindowListOption = [.optionOnScreenOnly, .excludeDesktopElements]
         guard let info = CGWindowListCopyWindowInfo(options, kCGNullWindowID) as? [[String: Any]] else {
             return nil
         }
         let ourPID = ProcessInfo.processInfo.processIdentifier
         var leftmost: CGFloat?
+        var count = 0
         for window in info {
             let pid = window[kCGWindowOwnerPID as String] as? pid_t ?? 0
             if pid == ourPID { continue }
@@ -236,9 +289,11 @@ final class StatusItemController: NSObject {
             guard height > 8, height < 44, width > 8, width < 400 else { continue }
             guard y < 48 else { continue }
             guard x > screen.frame.midX - 24 else { continue }
+            count += 1
             leftmost = min(leftmost ?? x, x)
         }
-        return leftmost
+        guard let leftmost else { return nil }
+        return (count, leftmost)
     }
 
     private func togglePopover() {
