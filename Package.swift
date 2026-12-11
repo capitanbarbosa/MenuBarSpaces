@@ -7,7 +7,10 @@ let package = Package(
     targets: [
         .executableTarget(
             name: "MenuBarSpaces",
-            path: "Sources/ActiveMenuBar"
+            path: "Sources/ActiveMenuBar",
+            linkerSettings: [
+                .linkedFramework("ServiceManagement")
+            ]
         )
     ]
 )

@@ -15,6 +15,12 @@ final class StatusItemController: NSObject {
     private var spaceObserver: NSObjectProtocol?
     private var suppressPositionUntil = Date.distantPast
     private var lastStripSize: NSSize = .zero
+    private var keepAliveTimer: Timer?
+    private var extraTimer: Timer?
+    private var lastExtraX: CGFloat = .nan
+    private var wakeObserver: NSObjectProtocol?
+    private var appLaunchObserver: NSObjectProtocol?
+    private var appQuitObserver: NSObjectProtocol?
 
     override init() {
         super.init()
@@ -49,6 +55,52 @@ final class StatusItemController: NSObject {
         ) { [weak self] _ in
             self?.suppressPositionUntil = Date().addingTimeInterval(1.6)
         }
+        wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.reveal()
+        }
+        keepAliveTimer = Timer.scheduledTimer(withTimeInterval: 8, repeats: true) { [weak self] _ in
+            guard let self, Date() >= self.suppressPositionUntil else { return }
+            if !self.stripIsOnMenuBar() {
+                self.reveal()
+            }
+        }
+        extraTimer = Timer.scheduledTimer(withTimeInterval: 0.4, repeats: true) { [weak self] _ in
+            self?.followExtrasIfNeeded()
+        }
+        let workspace = NSWorkspace.shared.notificationCenter
+        appLaunchObserver = workspace.addObserver(
+            forName: NSWorkspace.didLaunchApplicationNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
+                self?.followExtrasIfNeeded()
+            }
+        }
+        appQuitObserver = workspace.addObserver(
+            forName: NSWorkspace.didTerminateApplicationNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
+                self?.followExtrasIfNeeded()
+            }
+        }
+    }
+
+    /// Bring the strip back if macOS reused this process (reopen) or the
+    /// overlay vanished while we were still running.
+    func reveal() {
+        if panel == nil {
+            installPanel()
+        }
+        refreshStrip()
+        positionPanel(force: true)
+        panel?.orderFrontRegardless()
     }
 
     deinit {
@@ -58,6 +110,17 @@ final class StatusItemController: NSObject {
         if let spaceObserver {
             NSWorkspace.shared.notificationCenter.removeObserver(spaceObserver)
         }
+        if let wakeObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver)
+        }
+        if let appLaunchObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(appLaunchObserver)
+        }
+        if let appQuitObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(appQuitObserver)
+        }
+        keepAliveTimer?.invalidate()
+        extraTimer?.invalidate()
         panel?.orderOut(nil)
         panel = nil
     }
@@ -116,6 +179,7 @@ final class StatusItemController: NSObject {
         let size = sizeOverride ?? panel.frame.size
         let gap: CGFloat = 8
         let leftmostExtra = leftmostForeignMenuBarX(on: screen) ?? (visible.maxX - 220)
+        lastExtraX = leftmostExtra
         var x = leftmostExtra - size.width - gap
         x = min(max(x, visible.minX + 8), visible.maxX - size.width - 8)
         let y = frame.maxY - menuBarHeight + (menuBarHeight - size.height) / 2
@@ -129,6 +193,22 @@ final class StatusItemController: NSObject {
                 panel.setFrame(next, display: true)
             }
         }
+    }
+
+    /// Slide to stay left of status extras when an app adds or removes one.
+    /// Skipped during space switches so the bar does not stutter.
+    private func followExtrasIfNeeded() {
+        guard Date() >= suppressPositionUntil else { return }
+        guard let screen = NSScreen.main else { return }
+        guard let extra = leftmostForeignMenuBarX(on: screen) else { return }
+        if lastExtraX.isNaN || abs(extra - lastExtraX) > 6 {
+            positionPanel(force: true)
+        }
+    }
+
+    private func stripIsOnMenuBar() -> Bool {
+        guard let panel, panel.isVisible, let screen = NSScreen.main else { return false }
+        return abs(panel.frame.maxY - screen.frame.maxY) < 40
     }
 
     /// CG-window X of the leftmost on-screen extra in the menu bar, excluding us.

@@ -1,5 +1,7 @@
 import AppKit
 import ApplicationServices
+import Darwin
+import ServiceManagement
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private var statusItemController: StatusItemController?
@@ -24,6 +26,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         statusItemController = StatusItemController()
+        adoptLoginItem()
 
         if !AXIsProcessTrusted() {
             print("ActiveMenuBar: Accessibility OFF for \(Bundle.main.bundlePath)")
@@ -33,11 +36,41 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    /// Finder / Spotlight open an already-running LSUIElement app without
+    /// launching a new process. Restore the strip instead of appearing dead.
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        statusItemController?.reveal()
+        return false
+    }
+
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
         false
     }
 
     func applicationWillTerminate(_ notification: Notification) {
         statusItemController = nil
+    }
+
+    /// Bind Open at Login to this running copy, and drop the old LaunchAgent
+    /// that still pointed at ~/Applications/ActiveMenuBar.app.
+    private func adoptLoginItem() {
+        let label = "com.wiz.ActiveMenuBar"
+        let uid = getuid()
+        let plist = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/LaunchAgents/\(label).plist")
+        let bootout = Process()
+        bootout.executableURL = URL(fileURLWithPath: "/bin/launchctl")
+        bootout.arguments = ["bootout", "gui/\(uid)/\(label)"]
+        bootout.standardOutput = FileHandle.nullDevice
+        bootout.standardError = FileHandle.nullDevice
+        try? bootout.run()
+        bootout.waitUntilExit()
+        try? FileManager.default.removeItem(at: plist)
+
+        do {
+            try SMAppService.mainApp.register()
+        } catch {
+            print("ActiveMenuBar: login item register failed \(error)")
+        }
     }
 }
